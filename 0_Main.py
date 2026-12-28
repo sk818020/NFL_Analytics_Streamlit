@@ -824,6 +824,240 @@ def rb_first_down_efficiency(df):
 
     return qbs
 
+def rb_yac_dashboard():
+
+    st.header("Running Back Yards After Contact Analytics")
+
+    # ----------------------------------
+    # LOAD DATA
+    # ----------------------------------
+
+    @st.cache_data
+    def load_yac(season):
+        df = nfl.load_pfr_advstats(
+            seasons=season,
+            stat_type="rush",
+            summary_level="season"
+        ).to_pandas()
+
+        return df
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        season = st.selectbox(
+            "Season",
+            list(range(2018, 2027)),
+            index=8
+        )
+
+    with col2:
+        min_carries = st.slider(
+            "Minimum Carries",
+            25, 250, 75, 25
+        )
+
+    df = load_yac(season)
+
+    # ----------------------------------
+    # FILTER RUNNING BACKS
+    # ----------------------------------
+
+    df = df[df["pos"] == "RB"].copy()
+
+    # Avoid counting multi-team total rows
+    # when individual team rows also exist.
+    multi_team = df["tm"].str.match(r"^\d+TM$", na=False)
+
+    team_rows = df[~multi_team]
+
+    multi_ids = team_rows["pfr_id"].unique()
+
+    df = df[
+        ~multi_team |
+        ~df["pfr_id"].isin(multi_ids)
+    ].copy()
+
+    df = df[df["att"] >= min_carries].copy()
+
+    # ----------------------------------
+    # CALCULATE METRICS
+    # ----------------------------------
+
+    df["YAC Per Attempt"] = df["yac"] / df["att"]
+
+    df["YBC Per Attempt"] = df["ybc"] / df["att"]
+
+    df["Broken Tackles Per 100"] = (
+        df["brk_tkl"] / df["att"] * 100
+    )
+
+    df["YAC % of Rushing Yards"] = (
+        df["yac"] / df["yds"] * 100
+    )
+
+    df["Rushing Yards Per Attempt"] = (
+        df["yds"] / df["att"]
+    )
+
+    # ----------------------------------
+    # RANKING TABLE
+    # ----------------------------------
+
+    st.subheader("Running Back Rankings")
+
+    ranking = df.sort_values(
+        "YAC Per Attempt",
+        ascending=False
+    )
+
+    st.dataframe(
+        ranking[
+            [
+                "player",
+                "tm",
+                "att",
+                "yds",
+                "yac",
+                "YAC Per Attempt",
+                "YBC Per Attempt",
+                "brk_tkl",
+                "Broken Tackles Per 100"
+            ]
+        ].rename(columns={
+            "player": "Player",
+            "tm": "Team",
+            "att": "Carries",
+            "yds": "Rushing Yards",
+            "yac": "Total YAC",
+            "brk_tkl": "Broken Tackles"
+        }).round(2),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    # ----------------------------------
+    # CHART 1: YAC PER ATTEMPT
+    # ----------------------------------
+
+    st.subheader("Yards After Contact Per Attempt")
+    ranking['YAC Per Attempt'] = ranking['YAC Per Attempt'].round(2)
+    print(ranking.columns)
+    fig = px.bar(
+        ranking.sort_values("YAC Per Attempt").tail(10), #.head(10),
+        x="YAC Per Attempt",
+        y="player",
+        orientation="h",
+        color="YAC Per Attempt",
+        hover_data=[
+            "tm",
+            "att",
+            "yac",
+            "brk_tkl"
+        ],
+        text = 'YAC Per Attempt',
+        labels={
+            "player": "Running Back",
+            "YAC Per Attempt": "YAC Per Carry"
+        },
+        title="Running Back YAC Efficiency"
+    )
+
+    fig.update_layout(height=700)
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    # ----------------------------------
+    # CHART 2: YAC VS YBC
+    # ----------------------------------
+
+    st.subheader("Yards Before vs. After Contact")
+
+    fig = px.scatter(
+        df,
+        x="YBC Per Attempt",
+        y="YAC Per Attempt",
+        size="att",
+        color="tm",
+        hover_name="player",
+        hover_data=[
+            "att",
+            "yds",
+            "yac",
+            "brk_tkl"
+        ],
+        title="RB Contact Efficiency",
+        labels={
+            "YBC Per Attempt": "Yards Before Contact / Attempt",
+            "YAC Per Attempt": "Yards After Contact / Attempt"
+        }
+    )
+
+    fig.add_hline(
+        y=df["YAC Per Attempt"].mean(),
+        line_dash="dash"
+    )
+
+    fig.add_vline(
+        x=df["YBC Per Attempt"].mean(),
+        line_dash="dash"
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    # ----------------------------------
+    # CHART 3: BROKEN TACKLES
+    # ----------------------------------
+
+    st.subheader("Broken Tackle Effectiveness")
+
+    fig = px.scatter(
+        df,
+        x="Broken Tackles Per 100",
+        y="YAC Per Attempt",
+        size="att",
+        color="tm",
+        hover_name="player",
+        hover_data=[
+            "brk_tkl",
+            "att",
+            "yac"
+        ],
+        title="Broken Tackles vs. YAC Efficiency",
+        labels={
+            "Broken Tackles Per 100": "Broken Tackles per 100 Carries",
+            "YAC Per Attempt": "YAC Per Attempt"
+        }
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+    # ----------------------------------
+    # CHART 4: TOTAL YAC PRODUCTION
+    # ----------------------------------
+
+    st.subheader("Total Yards After Contact")
+
+    fig = px.bar(
+        ranking.sort_values("yac"),
+        x="yac",
+        y="player",
+        orientation="h",
+        color="tm",
+        hover_data=[
+            "att",
+            "YAC Per Attempt",
+            "brk_tkl"
+        ],
+        labels={
+            "yac": "Total Yards After Contact",
+            "player": "Running Back"
+        }
+    )
+
+    fig.update_layout(height=700)
+
+    st.plotly_chart(fig, use_container_width=True)
 
 
 tab1, tab2 = st.tabs(['QB First Down Efficiency', 'Running Back Efficiency'])
@@ -857,9 +1091,10 @@ with tab2:
 
         rb_first_down_efficiency(data)
 
-with col2:
-    
-        rushing_efficiency_graph(ryoe)
+    with col2:
 
-        top_rushing_efficiency(ryoe)
+            rushing_efficiency_graph(ryoe)
 
+            top_rushing_efficiency(ryoe)
+
+    rb_yac_dashboard()

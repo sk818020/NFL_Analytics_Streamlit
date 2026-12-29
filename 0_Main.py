@@ -1,1100 +1,418 @@
 import nflreadpy as nfl
-import streamlit as st
-import pandas as pd
-import plotly_express as px
-import datetime as dt
+import plotly.express as px
 import statsmodels.formula.api as smf
+import streamlit as st
 
-from streamlit import session_state
+st.set_page_config(layout="wide")
 
-st.set_page_config(layout='wide')
+CURRENT_SEASON = nfl.get_current_season()
+MIN_ATTEMPTS = 50
+CACHE_TTL = 6 * 60 * 60  # refresh data every 6 hours
+SCALE = "ylgnbu"
 
-seasons = range(2026, 2026+1)
-data = nfl.load_pbp(seasons)
-data = data.to_pandas()
 
-team_info = nfl.load_teams()
-team_info = team_info.to_pandas()
+# ------------------------------------------------------------------
+# Data
+# ------------------------------------------------------------------
 
-def display_header():
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Loading play-by-play...")
+def load_pbp(season):
+    return nfl.load_pbp(season).to_pandas()
 
-    st.markdown("""
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_rb_ids(season):
+    rosters = nfl.load_rosters(season).to_pandas()
+    return set(rosters.loc[rosters["position"].isin(["RB", "FB"]), "gsis_id"].dropna())
+
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_pfr_rushing(season):
+    return nfl.load_pfr_advstats(
+        seasons=season, stat_type="rush", summary_level="season"
+    ).to_pandas()
+
+
+@st.cache_data(ttl=CACHE_TTL)
+def calculate_rushing(pbp, rb_ids, min_attempts=MIN_ATTEMPTS):
+    """RYOE and efficiency stats for running backs.
+
+    The expected-yards model is fit on every qualifying run (all positions);
+    only the summary table is limited to running backs.
+    """
+    needed = ["rushing_yards", "down", "ydstogo", "yardline_100",
+              "score_differential", "run_location", "rusher_id", "rusher"]
+    runs = pbp[(pbp["play_type"] == "run") & (pbp["two_point_attempt"] != 1)]
+    runs = runs.dropna(subset=needed).copy()
+
+    model = smf.ols(
+        "rushing_yards ~ C(down) * ydstogo + I(ydstogo**2) + yardline_100"
+        " + C(run_location) + score_differential",
+        data=runs,
+    ).fit()
+
+    runs["expected_yards"] = model.predict(runs)
+    runs["ryoe"] = runs["rushing_yards"] - runs["expected_yards"]
+    runs["explosive"] = runs["rushing_yards"] >= 10
+    needed_share = runs["down"].map({1: 0.4, 2: 0.6, 3: 1.0, 4: 1.0})
+    runs["success"] = runs["rushing_yards"] >= needed_share * runs["ydstogo"]
+
+    stats = (
+        runs[runs["rusher_id"].isin(rb_ids)]
+        .groupby(["season", "rusher_id"], as_index=False)
+        .agg(
+            rusher=("rusher", "first"),
+            team=("posteam", lambda t: "/".join(t.unique())),
+            attempts=("ryoe", "size"),
+            rushing_yards=("rushing_yards", "sum"),
+            yards_per_carry=("rushing_yards", "mean"),
+            expected_yards=("expected_yards", "sum"),
+            ryoe_total=("ryoe", "sum"),
+            ryoe_per=("ryoe", "mean"),
+            explosive_rate=("explosive", "mean"),
+            success_rate=("success", "mean"),
+            first_downs=("first_down_rush", "sum"),
+            rushing_tds=("rush_touchdown", "sum"),
+        )
+    )
+    stats["first_down_rate"] = stats["first_downs"] / stats["attempts"]
+    return stats[stats["attempts"] >= min_attempts]
+
+
+# ------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------
+
+def show(fig, height=650):
+    fig.update_layout(height=height, template="plotly_white")
+    st.plotly_chart(fig, width="stretch")
+
+
+def add_reference_lines(fig, x=None, y=None, x_label=None, y_label=None):
+    style = dict(line_dash="dash", line_color="gray")
+    if x is not None:
+        fig.add_vline(x=x, annotation_text=x_label, **style)
+    if y is not None:
+        fig.add_hline(y=y, annotation_text=y_label, **style)
+
+
+def display_header(pbp):
+    updated = str(pbp["game_date"].max())
+    st.markdown(f"""
         <style>
-            .block-container {
-                padding-top: 5rem;
-            }
-
-            .custom-header {
-                background-color: #1E293B;
-                color: white;
-                padding: 1rem 2rem;
-                border-radius: 8px;
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                margin-bottom: 1.5rem;
-            }
-
-            .custom-header h1 {
-                margin: 0;
-                font-size: 1.5rem;
-                color: white;
-            }
+            .block-container {{ padding-top: 5rem; }}
+            .custom-header {{
+                background-color: #1E293B; color: white; padding: 1rem 2rem;
+                border-radius: 8px; display: flex; justify-content: space-between;
+                align-items: center; margin-bottom: 1.5rem;
+            }}
+            .custom-header h1 {{ margin: 0; font-size: 1.5rem; color: white; }}
         </style>
-
         <div class="custom-header">
             <h1>📊 NFL Analytics</h1>
-            <span>Last updated: 12-27-2026</span>
+            <span>{CURRENT_SEASON} season · games through {updated}</span>
         </div>
     """, unsafe_allow_html=True)
 
-display_header()
 
-@st.cache_data(show_spinner=False)
-def calculate_ryoe(df, min_attempts=50):
+# ------------------------------------------------------------------
+# Quarterbacks
+# ------------------------------------------------------------------
 
-    import pandas as pd
-    import statsmodels.formula.api as smf
-
-    # ------------------------------------------
-    # 1. Prepare data
-    # ------------------------------------------
-
-    pbp = df.copy()
-
-    # Filter qualifying rushing attempts
-    required_columns = [
-        'season',
-        'play_type',
-        'rusher_id',
-        'rusher',
-        'down',
-        'run_location',
-        'rushing_yards',
-        'ydstogo',
-        'yardline_100',
-        'score_differential'
-    ]
-
-    missing_columns = [
-        col for col in required_columns
-        if col not in pbp.columns
-    ]
-
-    if missing_columns:
-        raise ValueError(
-            f"Missing required columns: {missing_columns}"
-        )
-
-    run = pbp.loc[
-        (pbp['play_type'] == 'run') &
-        (pbp['rusher_id'].notna()) &
-        (pbp['rusher'].notna()) &
-        (pbp['down'].notna()) &
-        (pbp['run_location'].notna()) &
-        (pbp['rushing_yards'].notna()) &
-        (pbp['ydstogo'].notna()) &
-        (pbp['yardline_100'].notna()) &
-        (pbp['score_differential'].notna())
-    ].copy()
-
-    # Ensure numeric variables are numeric
-    numeric_columns = [
-        'rushing_yards',
-        'ydstogo',
-        'yardline_100',
-        'score_differential'
-    ]
-
-    for col in numeric_columns:
-        run[col] = pd.to_numeric(
-            run[col],
-            errors='coerce'
-        )
-
-    run = run.dropna(
-        subset=numeric_columns
-    ).copy()
-
-    # ------------------------------------------
-    # 2. Convert categorical variables
-    # ------------------------------------------
-
-    # Convert down to numeric
-    run['down'] = pd.to_numeric(
-        run['down'],
-        errors='coerce'
-    )
-
-    run = run.dropna(subset=['down']).copy()
-
-    # Convert categorical variables
-    run['run_location'] = run['run_location'].astype('category')
-
-    # ------------------------------------------
-    # 3. Expected rushing yards model
-    # ------------------------------------------
-
-    formula = """
-        rushing_yards ~
-        C(down) +
-        ydstogo +
-        I(ydstogo**2) +
-        C(down):ydstogo +
-        yardline_100 +
-        C(run_location) +
-        score_differential
-    """
-
-    model = smf.ols(
-        formula=formula,
-        data=run
-    ).fit()
-
-    # ------------------------------------------
-    # 4. Calculate RYOE
-    # ------------------------------------------
-
-    run['expected_yards'] = model.predict(run)
-
-    run['ryoe'] = (
-        run['rushing_yards'] -
-        run['expected_yards']
-    )
-
-    # ------------------------------------------
-    # 5. Calculate explosive runs
-    # ------------------------------------------
-
-    # Explosive run = 10+ yards
-    run['explosive'] = (
-        run['rushing_yards'] >= 10
-    ).astype(int)
-
-    # ------------------------------------------
-    # 6. Calculate rushing success
-    # ------------------------------------------
-
-    # Calculate rushing success
-    run['success'] = (
-            (
-                    (run['down'] == 1) &
-                    (run['rushing_yards'] >= 0.4 * run['ydstogo'])
-            ) |
-            (
-                    (run['down'] == 2) &
-                    (run['rushing_yards'] >= 0.6 * run['ydstogo'])
-            ) |
-            (
-                    (run['down'] == 3) &
-                    (run['rushing_yards'] >= run['ydstogo'])
-            ) |
-            (
-                    (run['down'] == 4) &
-                    (run['rushing_yards'] >= run['ydstogo'])
-            )
-    ).astype(int)
-
-    # ------------------------------------------
-    # 7. Aggregate player statistics
-    # ------------------------------------------
-
-    ryoe = (
-        run.groupby(
-            ['season', 'rusher_id', 'rusher'],
-            observed=True
-        )
+def qb_totals(plays):
+    return (
+        plays.groupby(["passer_player_id", "posteam"], as_index=False)
         .agg(
-            attempts=('ryoe', 'count'),
-
-            rushing_yards=('rushing_yards', 'sum'),
-
-            yards_per_carry=('rushing_yards', 'mean'),
-
-            expected_yards=('expected_yards', 'sum'),
-
-            ryoe_total=('ryoe', 'sum'),
-
-            ryoe_per=('ryoe', 'mean'),
-
-            explosive_runs=('explosive', 'sum'),
-
-            explosive_rate=('explosive', 'mean'),
-
-            success_rate=('success', 'mean')
+            passer=("passer_player_name", "first"),
+            firsts=("first_down_pass", "sum"),
+            tds=("pass_touchdown", "sum"),
         )
-        .reset_index()
     )
 
-    # ------------------------------------------
-    # 8. Filter minimum rushing attempts
-    # ------------------------------------------
 
-    ryoe = ryoe.loc[
-        ryoe['attempts'] >= min_attempts
-    ].copy()
-
-    # ------------------------------------------
-    # 9. Additional formatting
-    # ------------------------------------------
-
-    rate_columns = [
-        'explosive_rate',
-        'success_rate'
-    ]
-
-    # Sort by total RYOE
-    ryoe = ryoe.sort_values(
-        'ryoe_total',
-        ascending=False
-    ).reset_index(drop=True)
-
-    return ryoe, model
-
-def rushing_efficiency_graph(ryoe):
-
-    fig = px.scatter(
-        ryoe,
-        x='yards_per_carry',
-        y='success_rate',
-        size='attempts',
-        color='explosive_rate',
-        hover_name='rusher',
-        hover_data={
-            'season': True,
-            'attempts': True,
-            'yards_per_carry': ':.2f',
-            'ryoe_per': ':.2f',
-            'success_rate': ':.1%',
-            'explosive_rate': ':.1%',
-            'ryoe_total': ':.1f'
-        },
-        color_continuous_scale='ylgnbu',
-        size_max=25,
-        title='Running Back Rushing Efficiency',
-        subtitle='Explosive rate is rate of plays >= 10 yards. Success reflects how many yards achieved given yards needed.',
-        labels={
-            'yards_per_carry': 'Yards Per Carry',
-            'success_rate': 'Rushing Success Rate',
-            'explosive_rate': 'Explosive Run Rate',
-            'attempts': 'Rushing Attempts'
-        },
-        template='plotly_white'
-    )
-
-    # Average reference lines
-    fig.add_hline(
-        y=ryoe['success_rate'].mean(),
-        line_dash='dash',
-        line_color='gray',
-        annotation_text='Average Success Rate'
-    )
-
-    fig.add_vline(
-        x=ryoe['yards_per_carry'].mean(),
-        line_dash='dash',
-        line_color='gray',
-        annotation_text='Average YPC'
-    )
-
-    fig.update_layout(
-        height=700,
-        hovermode='closest',
-        coloraxis_colorbar_title='Explosive Rate'
-    )
-
-    st.plotly_chart(
-        fig,
-        width = 'content'
-    )
-
-def top_rushing_efficiency(ryoe, top_n=15):
-
-    top = (
-        ryoe.sort_values(
-            'ryoe_per',
-            ascending=False
-        )
-        .head(top_n)
-        .sort_values('ryoe_per')
-    )
-
-    fig = px.bar(
-        top,
-        x='ryoe_per',
-        y='rusher',
-        orientation='h',
-        color='success_rate',
-        hover_data=[
-            'attempts',
-            'yards_per_carry',
-            'explosive_rate',
-            'ryoe_total'
-        ],
-        color_continuous_scale='ylgnbu',
-        title=f'Top {top_n} Running Backs - RYOE Per Attempt',
-        labels={
-            'ryoe_per': 'RYOE Per Attempt',
-            'rusher': 'Running Back',
-            'success_rate': 'Success Rate'
-        },
-        template='plotly_white'
-    )
-
-    fig.update_layout(
-        height=650,
-        yaxis_title=None
-    )
-
-    st.plotly_chart(
-        fig,
-        width = 'content'
-    )
-
-def ryoe_graph(df, min_attempts=50):
-
-    ryoe, model = calculate_ryoe(df, min_attempts)
-
-    fig = px.scatter(
-        ryoe,
-        x='attempts',
-        y='ryoe_total',
-        color='ryoe_per',
-        size='yards_per_carry',
-        hover_name='rusher',
-        hover_data={
-            'season': True,
-            'attempts': True,
-            'ryoe_total': ':.1f',
-            'ryoe_per': ':.2f',
-            'yards_per_carry': ':.2f',
-            'expected_yards': ':.2f'
-        },
-        color_continuous_scale='ylgnbu',
-        title='Running Back Rushing Yards Over Expected',
-        labels={
-            'attempts': 'Rushing Attempts',
-            'ryoe_total': 'Total RYOE',
-            'ryoe_per': 'RYOE Per Attempt',
-            'yards_per_carry': 'Yards Per Carry'
-        },
-        template='plotly_white'
-    )
-
-    # Zero reference line
-    fig.add_hline(
-        y=0,
-        line_dash='dash',
-        line_color='gray'
-    )
-
-    fig.update_layout(
-        height=650,
-        hovermode='closest',
-        coloraxis_colorbar_title='RYOE / Attempt'
-    )
-
-    st.plotly_chart(
-        fig,
-        width = 'content'
-    )
-
-    return ryoe, model
-
-def ryoe_efficiency_graph(ryoe):
-
-    fig = px.scatter(
-        ryoe,
-        x='ryoe_per',
-        y='ryoe_total',
-        size='attempts',
-        color='yards_per_carry',
-        hover_name='rusher',
-        hover_data={
-            'season': True,
-            'attempts': True,
-            'ryoe_total': ':.1f',
-            'ryoe_per': ':.2f',
-            'yards_per_carry': ':.2f'
-        },
-        color_continuous_scale='ylgnbu',
-        size_max=35,
-        title='Running Back Efficiency: Total RYOE vs. RYOE Per Attempt',
-        subtitle='RYOE = rush yards over expected. The number of yards over what they would be expected to get.',
-        labels={
-            'ryoe_per': 'RYOE Per Attempt',
-            'ryoe_total': 'Total RYOE',
-            'attempts': 'Rushing Attempts',
-            'yards_per_carry': 'Yards Per Carry'
-        },
-        template='plotly_white'
-    )
-
-    # Reference lines
-    fig.add_hline(
-        y=0,
-        line_dash='dash',
-        line_color='gray'
-    )
-
-    fig.add_vline(
-        x=0,
-        line_dash='dash',
-        line_color='gray'
-    )
-
-    fig.update_layout(
-        height=700,
-        hovermode='closest',
-        coloraxis_colorbar_title='Yards Per Carry'
-    )
-
-    st.plotly_chart(
-        fig,
-        width = 'content'
-    )
-
-def first_down_qb(df):
-
-
-
-    # ----------------------------------
-    # FILTERS
-    # ----------------------------------
-
+def first_down_qb(pbp):
+    distances = {
+        "All Passes": None,
+        "Short Passes (<20 yards)": lambda d: d["air_yards"] < 20,
+        "Long Passes (>=20 yards)": lambda d: d["air_yards"] >= 20,
+    }
     col1, col2 = st.columns(2)
+    distance = col1.selectbox("Pass Distance", list(distances))
+    location = col2.selectbox(
+        "Pass Location",
+        ["All Locations", *sorted(pbp["pass_location"].dropna().unique())],
+    )
 
-    with col1:
-        pass_filter = st.selectbox(
-            'Pass Distance',
-            [
-                'All Passes',
-                'Short Passes (<20 yards)',
-                'Long Passes (>=20 yards)'
-            ],
-            key='qb_pass_distance'
-        )
+    plays = pbp[(pbp["pass_attempt"] == 1) & pbp["air_yards"].notna()]
+    if distances[distance]:
+        plays = plays[distances[distance](plays)]
+    if location != "All Locations":
+        plays = plays[plays["pass_location"] == location]
 
-    with col2:
-        locations = sorted(
-            df['pass_location'].dropna().unique().tolist()
-        )
-
-        location_filter = st.selectbox(
-            'Pass Location',
-            ['All Locations'] + locations,
-            key='qb_pass_location'
-        )
-
-    # ----------------------------------
-    # FILTER DATA
-    # ----------------------------------
-
-    plot_data = df[
-        (df['pass_attempt'] == 1) &
-        (df['air_yards'].notna()) &
-        (df['passer_player_name'].notna())
-    ].copy()
-
-    # Distance filter
-    if pass_filter == 'Short Passes (<20 yards)':
-        plot_data = plot_data[plot_data['air_yards'] < 20]
-
-    elif pass_filter == 'Long Passes (>=20 yards)':
-        plot_data = plot_data[plot_data['air_yards'] >= 20]
-
-    # Location filter
-    if location_filter != 'All Locations':
-        plot_data = plot_data[
-            plot_data['pass_location'] == location_filter
-        ]
-
-    # ----------------------------------
-    # AGGREGATE QB STATISTICS
-    # ----------------------------------
-
-    qbs = plot_data.groupby(
-        ['passer_player_name', 'posteam']
-    ).agg(
-        firsts=('first_down', 'sum'),
-        tds=('pass_touchdown', 'sum')
-    ).reset_index()
-
-    # Check sufficient observations
-    if len(qbs) < 2 or qbs['firsts'].nunique() < 2:
-        st.warning('Not enough observations to calculate regression.')
+    qbs = qb_totals(plays)
+    if len(qbs) < 3 or qbs["firsts"].nunique() < 2 or qbs["tds"].nunique() < 2:
+        st.warning("Not enough observations to calculate a regression.")
         return
 
-    # ----------------------------------
-    # SCATTER PLOT
-    # ----------------------------------
-
     fig = px.scatter(
-        qbs,
-        x='firsts',
-        y='tds',
-        size='tds',
-        size_max=20,
-        hover_data=[
-            'passer_player_name',
-            'posteam',
-            'firsts',
-            'tds'
-        ],
-        trendline='ols',
-        width=750,
-        height=500,
-        labels={
-            'firsts': 'Passing First Downs',
-            'tds': 'Passing Touchdowns'
-        },
-        title='Touchdowns vs First Downs',
-        template='plotly_white'
+        qbs, x="firsts", y="tds", trendline="ols",
+        hover_name="passer", hover_data=["posteam"],
+        title=f"Touchdowns vs First Downs<br><sup>{distance} | {location}</sup>",
+        labels={"firsts": "Passing First Downs", "tds": "Passing Touchdowns"},
     )
-
-    # ----------------------------------
-    # REGRESSION RESULTS
-    # ----------------------------------
-
-    results = px.get_trendline_results(fig)
-    model = results['px_fit_results'].iloc[0]
-
-    params = model.params
-
-    intercept = float(params[0])
-    slope = float(params[1])
-    r_squared = float(model.rsquared)
-
-    sign = '+' if intercept >= 0 else '-'
-
-    equation = (
-        f'y = {slope:.3f}x {sign} {abs(intercept):.3f}'
-        f'<br>R² = {r_squared:.3f}'
-    )
-
-    # Regression annotation
+    fit = px.get_trendline_results(fig)["px_fit_results"].iloc[0]
+    intercept, slope = fit.params
     fig.add_annotation(
-        x=0.05,
-        y=0.95,
-        xref='paper',
-        yref='paper',
-        text=equation,
-        showarrow=False,
-        font=dict(size=14, color='red'),
-        align='left',
-        bgcolor='white',
-        bordercolor='red',
-        borderwidth=1,
-        borderpad=6
+        x=0.05, y=0.95, xref="paper", yref="paper", showarrow=False,
+        text=f"y = {slope:.3f}x {intercept:+.3f}<br>R² = {fit.rsquared:.3f}",
+        font=dict(size=14, color="red"), bgcolor="white",
+        bordercolor="red", borderwidth=1, borderpad=6,
+    )
+    show(fig, height=500)
+
+    st.markdown(
+        f"- With these filters, first downs account for **{fit.rsquared:.0%}** of the "
+        "variation in touchdowns between passers. This is an association, not proof "
+        "of cause.\n"
+        "- All passers are included, so backups with very few throws affect the fit."
     )
 
-    # Subtitle
-    fig.add_annotation(
-        text=(
-            f'{pass_filter} | '
-            f'{location_filter} | '
-            'Relationship between passing first downs and touchdowns'
-        ),
-        xref='paper',
-        yref='paper',
-        x=0.5,
-        y=1.08,
-        showarrow=False,
-        font=dict(size=12, color='gray')
-    )
 
-    # Layout
-    fig.update_layout(
-        template='plotly_white',
-        title=dict(
-            x=0.5,
-            xanchor='center',
-            font=dict(size=24)
-        ),
-        margin=dict(l=70, r=70, t=110, b=70)
-    )
-
-    st.plotly_chart(fig, width = 'content')
-
-def top_10_firsts_bar(data):
-
-    # Filter passing first downs
-    qbs = data.query(
-        'first_down == 1 and passer_player_name.notnull()'
-    )
-
-    # Aggregate QB statistics
-    qbs = qbs.groupby(
-        ['passer_player_name', 'posteam']
-    ).agg(
-        firsts=('first_down', 'sum'),
-        tds=('pass_touchdown', 'sum')
-    ).reset_index()
-
-    # Sort and select top 10
-    top10 = (
-        qbs.sort_values('firsts', ascending=False)
-        .head(10)
-        .copy()
-    )
-
-    # Create bar chart
-    fig = px.bar(
-        top10,
-        x='firsts',
-        y='passer_player_name',
-        orientation='h',
-        title='Top 10 QBs by Number of First Downs',
-        labels={
-            'firsts': '# of First Downs',
-            'passer_player_name': 'Quarterback',
-            'tds': 'Passing Touchdowns'
-        },
-        height=500,
-        text='firsts',
-        color='tds',
-        color_continuous_scale='Blues',
-        hover_data=['posteam', 'tds']
-    )
-
-    fig.update_traces(
-        textposition='outside'
-    )
-
-    fig.update_layout(
-        template='plotly_white',
-        yaxis=dict(
-            categoryorder='total ascending'
-        ),
-        coloraxis_colorbar=dict(
-            title='Touchdowns'
-        )
-    )
-
-    st.plotly_chart(fig, width = 'content')
-
-    # Identify league leader
-    leader = top10.iloc[0]['passer_player_name']
-    leader_team = top10.iloc[0]['posteam']
-
-    # Calculate correlation between first downs and touchdowns
-    if len(qbs) >= 2:
-        correlation = qbs['firsts'].corr(qbs['tds'])
-
-        st.markdown(
-            f"**{leader} ({leader_team})** leads the league "
-            f"in passing first downs with {top10.iloc[0]['firsts']}. "
-            f"The correlation between passing first downs and "
-            f"touchdowns across qualifying quarterbacks is "
-            f"{correlation:.1%}."
-        )
-
-def rb_first_down_efficiency(df):
-
-    # ----------------------------------
-    # FILTER DATA
-    # ----------------------------------
-
-    # Identify player column
-    player_col = (
-        'rusher_player_name'
-        if 'rusher_player_name' in df.columns
-        else 'rusher'
-    )
-
-    # Identify rushing first-down column
-    first_down_col = (
-        'first_down_rush'
-        if 'first_down_rush' in df.columns
-        else 'first_down'
-    )
-
-    # Filter rushing attempts
-    runs = df.loc[
-        (df['play_type'] == 'run') &
-        (df[player_col].notna()) &
-        (df['posteam'].notna())
-    ].copy()
-
-    # ----------------------------------
-    # AGGREGATE STATISTICS
-    # ----------------------------------
-
-    qbs = (
-        runs.groupby(
-            ['season', player_col, 'posteam']
-        )
-        .agg(
-            attempts=('play_type', 'count'),
-            first_downs=(first_down_col, 'sum'),
-            rushing_yards=('rushing_yards', 'sum'),
-            rushing_tds=('rush_touchdown', 'sum')
-        )
-        .reset_index()
-    )
-
-    # ----------------------------------
-    # CALCULATE EFFICIENCY
-    # ----------------------------------
-
-    qbs['first_down_rate'] = (
-        qbs['first_downs'] / qbs['attempts']
-    )
-
-    qbs['yards_per_carry'] = (
-        qbs['rushing_yards'] / qbs['attempts']
-    )
-
-    # Minimum attempts
-    qbs = qbs.loc[
-        qbs['attempts'] >= 50
-    ].copy()
-
+def top_10_firsts_bar(pbp):
+    qbs = qb_totals(pbp[pbp["first_down_pass"] == 1])
     if qbs.empty:
-        st.warning('No qualifying running backs found.')
+        st.warning("No passing first downs found.")
         return
+    top10 = qbs.nlargest(10, "firsts")
 
-    # ----------------------------------
-    # SCATTER PLOT
-    # ----------------------------------
+    fig = px.bar(
+        top10, x="firsts", y="passer", orientation="h", text="firsts",
+        color="tds", color_continuous_scale="Blues", hover_data=["posteam"],
+        title="Top 10 QBs by Passing First Downs",
+        labels={"firsts": "# of First Downs", "passer": "Quarterback",
+                "tds": "Touchdowns"},
+    )
+    fig.update_traces(textposition="outside")
+    fig.update_yaxes(categoryorder="total ascending")
+    show(fig, height=500)
 
-    fig = px.scatter(
-        qbs,
-        x='attempts',
-        y='first_down_rate',
-        size='first_downs',
-        color='rushing_tds',
-        size_max=25,
-        hover_name=player_col,
-        hover_data={
-            'season': True,
-            'posteam': True,
-            'attempts': True,
-            'first_downs': True,
-            'first_down_rate': ':.1%',
-            'yards_per_carry': ':.2f',
-            'rushing_tds': True
-        },
-        color_continuous_scale='ylgnbu',
-        title='Running Back First-Down Efficiency',
-        labels={
-            'attempts': 'Rushing Attempts',
-            'first_down_rate': 'First Downs Per Attempt',
-            'first_downs': 'Rushing First Downs',
-            'rushing_tds': 'Touchdowns'
-        },
-        template='plotly_white'
+    leader = top10.iloc[0]
+    st.markdown(
+        f"**{leader['passer']} ({leader['posteam']})** leads the league in passing "
+        f"first downs with {leader['firsts']:.0f}. The correlation between first "
+        f"downs and touchdowns across passers is r = {qbs['firsts'].corr(qbs['tds']):.2f}."
     )
 
-    # ----------------------------------
-    # REFERENCE LINES
-    # ----------------------------------
 
-    fig.add_hline(
-        y=qbs['first_down_rate'].mean(),
-        line_dash='dash',
-        line_color='gray',
-        annotation_text='Average First-Down Rate'
+# ------------------------------------------------------------------
+# Running backs: play-by-play
+# ------------------------------------------------------------------
+
+RB_LABELS = {
+    "attempts": "Rushing Attempts", "yards_per_carry": "Yards Per Carry",
+    "ryoe_total": "Total RYOE", "ryoe_per": "RYOE Per Attempt",
+    "success_rate": "Success Rate", "explosive_rate": "Explosive Run Rate",
+    "first_down_rate": "First Downs Per Attempt", "rushing_tds": "Touchdowns",
+    "first_downs": "Rushing First Downs", "rusher": "Running Back",
+}
+RB_HOVER = {
+    "team": True, "attempts": True, "yards_per_carry": ":.2f", "ryoe_per": ":.2f",
+    "ryoe_total": ":.1f", "success_rate": ":.1%", "explosive_rate": ":.1%",
+}
+
+
+def rb_scatter(rb, x, y, size, color, title, **kwargs):
+    return px.scatter(
+        rb, x=x, y=y, size=size, color=color, title=title, size_max=25,
+        hover_name="rusher", hover_data=RB_HOVER, labels=RB_LABELS,
+        color_continuous_scale=SCALE, **kwargs,
     )
 
-    fig.add_vline(
-        x=qbs['attempts'].mean(),
-        line_dash='dash',
-        line_color='gray',
-        annotation_text='Average Attempts'
+
+def ryoe_chart(rb):
+    fig = rb_scatter(
+        rb, "ryoe_per", "ryoe_total", "attempts", "yards_per_carry",
+        "Total RYOE vs. RYOE Per Attempt",
+        subtitle="RYOE = rushing yards over expected.",
     )
+    add_reference_lines(fig, x=0, y=0)
+    show(fig, 700)
 
-    # ----------------------------------
-    # LAYOUT
-    # ----------------------------------
 
-    fig.update_layout(
-        height=655,
-        hovermode='closest',
-        coloraxis_colorbar_title='Touchdowns',
-        title=dict(
-      #      x = 0.5
-        )
+def efficiency_chart(rb):
+    fig = rb_scatter(
+        rb, "yards_per_carry", "success_rate", "attempts", "explosive_rate",
+        "Rushing Efficiency",
+        subtitle="Explosive = 10+ yards. Success = 40% / 60% / 100% of yards to go.",
     )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
+    add_reference_lines(
+        fig, x=rb["yards_per_carry"].mean(), y=rb["success_rate"].mean(),
+        x_label="Average YPC", y_label="Average Success Rate",
     )
+    show(fig, 700)
 
-    return qbs
 
-def rb_yac_dashboard():
+def first_down_chart(rb):
+    fig = rb_scatter(
+        rb, "attempts", "first_down_rate", "first_downs", "rushing_tds",
+        "First-Down Efficiency",
+    )
+    add_reference_lines(
+        fig, x=rb["attempts"].mean(), y=rb["first_down_rate"].mean(),
+        x_label="Average Attempts", y_label="Average First-Down Rate",
+    )
+    show(fig)
 
-    st.header("Running Back Yards After Contact Analytics")
 
-    # ----------------------------------
-    # LOAD DATA
-    # ----------------------------------
+def top_ryoe_chart(rb, top_n=15):
+    fig = px.bar(
+        rb.nlargest(top_n, "ryoe_per"), x="ryoe_per", y="rusher", orientation="h",
+        color="success_rate", color_continuous_scale=SCALE, labels=RB_LABELS,
+        hover_data=["team", "attempts", "yards_per_carry", "ryoe_total"],
+        title=f"Top {top_n} Running Backs: RYOE Per Attempt",
+    )
+    fig.update_yaxes(categoryorder="total ascending", title=None)
+    show(fig)
 
-    @st.cache_data
-    def load_yac(season):
-        df = nfl.load_pfr_advstats(
-            seasons=season,
-            stat_type="rush",
-            summary_level="season"
-        ).to_pandas()
 
-        return df
+# ------------------------------------------------------------------
+# Running backs: yards after contact (PFR)
+# ------------------------------------------------------------------
 
-    col1, col2 = st.columns(2)
+def prepare_yac(raw, min_carries):
+    df = raw[raw["pos"].isin(["RB", "FB"])]
 
-    with col1:
-        season = st.selectbox(
-            "Season",
-            list(range(2018, 2027)),
-            index=8
-        )
+    # Drop "2TM"-style total rows only when the per-team rows also exist
+    total = df["tm"].str.match(r"^\d+TM$", na=False)
+    df = df[~total | ~df["pfr_id"].isin(df.loc[~total, "pfr_id"])]
 
-    with col2:
-        min_carries = st.slider(
-            "Minimum Carries",
-            25, 250, 75, 25
-        )
-
-    df = load_yac(season)
-
-    # ----------------------------------
-    # FILTER RUNNING BACKS
-    # ----------------------------------
-
-    df = df[df["pos"] == "RB"].copy()
-
-    # Avoid counting multi-team total rows
-    # when individual team rows also exist.
-    multi_team = df["tm"].str.match(r"^\d+TM$", na=False)
-
-    team_rows = df[~multi_team]
-
-    multi_ids = team_rows["pfr_id"].unique()
-
-    df = df[
-        ~multi_team |
-        ~df["pfr_id"].isin(multi_ids)
-    ].copy()
-
+    df = df.groupby("pfr_id", as_index=False).agg(
+        player=("player", "first"),
+        tm=("tm", lambda t: "/".join(sorted(set(t.dropna())))),
+        att=("att", "sum"), yds=("yds", "sum"), yac=("yac", "sum"),
+        ybc=("ybc", "sum"), brk_tkl=("brk_tkl", "sum"),
+    )
     df = df[df["att"] >= min_carries].copy()
 
-    # ----------------------------------
-    # CALCULATE METRICS
-    # ----------------------------------
-
     df["YAC Per Attempt"] = df["yac"] / df["att"]
-
     df["YBC Per Attempt"] = df["ybc"] / df["att"]
+    df["Yards Per Attempt"] = df["yds"] / df["att"]
+    df["Broken Tackles Per 100"] = 100 * df["brk_tkl"] / df["att"]
+    df["YAC % of Yards"] = 100 * df["yac"] / df["yds"].where(df["yds"] > 0)
+    return df
 
-    df["Broken Tackles Per 100"] = (
-        df["brk_tkl"] / df["att"] * 100
-    )
 
-    df["YAC % of Rushing Yards"] = (
-        df["yac"] / df["yds"] * 100
-    )
+def show_table(df):
+    st.dataframe(df.round(2), width="stretch", hide_index=True)
 
-    df["Rushing Yards Per Attempt"] = (
-        df["yds"] / df["att"]
-    )
 
-    # ----------------------------------
-    # RANKING TABLE
-    # ----------------------------------
+def running_back_yac():
+    st.subheader("Yards After Contact")
+    col1, col2 = st.columns(2)
+    seasons = list(range(2018, CURRENT_SEASON + 1))
+    season = col1.selectbox("Season", seasons, index=len(seasons) - 1)
+    min_carries = col2.slider("Minimum Carries", 25, 250, 75, 25)
 
-    st.subheader("Running Back Rankings")
+    df = prepare_yac(load_pfr_rushing(season), min_carries)
+    if df.empty:
+        st.warning("No running backs meet the minimum carries requirement.")
+        return
 
-    ranking = df.sort_values(
-        "YAC Per Attempt",
-        ascending=False
-    )
+    metrics = ["YAC Per Attempt", "YBC Per Attempt", "Broken Tackles Per 100",
+               "YAC % of Yards", "Yards Per Attempt"]
+    ranks = df[metrics].rank(ascending=False).add_suffix(" Rank")
+    overall = df[["player", "tm", "att"]].join(ranks)
+    overall["Average Ranking"] = ranks.mean(axis=1)
+    overall.insert(0, "Rank", overall["Average Ranking"].rank(method="min").astype(int))
 
-    st.dataframe(
-        ranking[
-            [
-                "player",
-                "tm",
-                "att",
-                "yds",
-                "yac",
-                "YAC Per Attempt",
-                "YBC Per Attempt",
-                "brk_tkl",
-                "Broken Tackles Per 100"
-            ]
-        ].rename(columns={
-            "player": "Player",
-            "tm": "Team",
-            "att": "Carries",
-            "yds": "Rushing Yards",
-            "yac": "Total YAC",
-            "brk_tkl": "Broken Tackles"
-        }).round(2),
-        use_container_width=True,
-        hide_index=True
-    )
+    names = {"player": "Running Back", "tm": "Team", "att": "Carries",
+             "yds": "Rushing Yards", "yac": "Total YAC", "brk_tkl": "Broken Tackles"}
 
-    # ----------------------------------
-    # CHART 1: YAC PER ATTEMPT
-    # ----------------------------------
+    # Tables and charts are laid out in side-by-side pairs
+    left, right = st.columns(2)
+    left.markdown("**Overall Rankings**")
+    with left:
+        show_table(overall.sort_values("Rank").rename(columns=names))
+    right.markdown("**Statistics**")
+    columns = ["player", "tm", "att", "yds", "yac", "YAC Per Attempt",
+               "YBC Per Attempt", "brk_tkl", "Broken Tackles Per 100"]
+    with right:
+        show_table(df.sort_values("YAC Per Attempt", ascending=False)[columns]
+                   .rename(columns=names))
 
-    st.subheader("Yards After Contact Per Attempt")
-    ranking['YAC Per Attempt'] = ranking['YAC Per Attempt'].round(2)
-    print(ranking.columns)
+    hover = ["tm", "att", "yds", "yac", "brk_tkl"]
+
     fig = px.bar(
-        ranking.sort_values("YAC Per Attempt").tail(10), #.head(10),
-        x="YAC Per Attempt",
-        y="player",
-        orientation="h",
-        color="YAC Per Attempt",
-        hover_data=[
-            "tm",
-            "att",
-            "yac",
-            "brk_tkl"
-        ],
-        text = 'YAC Per Attempt',
-        labels={
-            "player": "Running Back",
-            "YAC Per Attempt": "YAC Per Carry"
-        },
-        title="Running Back YAC Efficiency"
+        df.nlargest(10, "YAC Per Attempt"), x="YAC Per Attempt", y="player",
+        orientation="h", color="YAC Per Attempt", text_auto=".2f",
+        hover_data=hover, labels=names, title="Top 10: YAC Per Attempt",
     )
-
-    fig.update_layout(height=700)
-
-    st.plotly_chart(fig, use_container_width=True)
-
-    # ----------------------------------
-    # CHART 2: YAC VS YBC
-    # ----------------------------------
-
-    st.subheader("Yards Before vs. After Contact")
+    fig.update_yaxes(categoryorder="total ascending")
+    left, right = st.columns(2)
+    with left:
+        show(fig)
 
     fig = px.scatter(
-        df,
-        x="YBC Per Attempt",
-        y="YAC Per Attempt",
-        size="att",
-        color="tm",
-        hover_name="player",
-        hover_data=[
-            "att",
-            "yds",
-            "yac",
-            "brk_tkl"
-        ],
-        title="RB Contact Efficiency",
-        labels={
-            "YBC Per Attempt": "Yards Before Contact / Attempt",
-            "YAC Per Attempt": "Yards After Contact / Attempt"
-        }
+        df, x="YBC Per Attempt", y="YAC Per Attempt", size="att", color="tm",
+        hover_name="player", hover_data=hover, labels=names,
+        title="Yards Before vs. After Contact",
     )
-
-    fig.add_hline(
-        y=df["YAC Per Attempt"].mean(),
-        line_dash="dash"
-    )
-
-    fig.add_vline(
-        x=df["YBC Per Attempt"].mean(),
-        line_dash="dash"
-    )
-
-    st.plotly_chart(fig, use_container_width=True)
-
-    # ----------------------------------
-    # CHART 3: BROKEN TACKLES
-    # ----------------------------------
-
-    st.subheader("Broken Tackle Effectiveness")
+    add_reference_lines(fig, x=df["YBC Per Attempt"].mean(),
+                        y=df["YAC Per Attempt"].mean())
+    with right:
+        show(fig)
 
     fig = px.scatter(
-        df,
-        x="Broken Tackles Per 100",
-        y="YAC Per Attempt",
-        size="att",
-        color="tm",
-        hover_name="player",
-        hover_data=[
-            "brk_tkl",
-            "att",
-            "yac"
-        ],
+        df, x="Broken Tackles Per 100", y="YAC Per Attempt", size="att",
+        color="tm", hover_name="player", hover_data=hover, labels=names,
         title="Broken Tackles vs. YAC Efficiency",
-        labels={
-            "Broken Tackles Per 100": "Broken Tackles per 100 Carries",
-            "YAC Per Attempt": "YAC Per Attempt"
-        }
     )
-
-    st.plotly_chart(fig, use_container_width=True)
-
-    # ----------------------------------
-    # CHART 4: TOTAL YAC PRODUCTION
-    # ----------------------------------
-
-    st.subheader("Total Yards After Contact")
+    left, right = st.columns(2)
+    with left:
+        show(fig)
 
     fig = px.bar(
-        ranking.sort_values("yac"),
-        x="yac",
-        y="player",
-        orientation="h",
-        color="tm",
-        hover_data=[
-            "att",
-            "YAC Per Attempt",
-            "brk_tkl"
-        ],
-        labels={
-            "yac": "Total Yards After Contact",
-            "player": "Running Back"
-        }
+        df, x="yac", y="player", orientation="h", color="tm",
+        hover_data=hover, labels=names, title="Total Yards After Contact",
     )
+    fig.update_yaxes(categoryorder="total ascending")
+    with right:
+        show(fig, max(650, 20 * len(df)))
 
-    fig.update_layout(height=700)
 
-    st.plotly_chart(fig, use_container_width=True)
+# ------------------------------------------------------------------
+# Page
+# ------------------------------------------------------------------
+
+def main():
+    pbp = load_pbp(CURRENT_SEASON)
+    display_header(pbp)
+
+    qb_tab, rb_tab = st.tabs(["QB First Down Efficiency", "Running Back Efficiency"])
+
+    with qb_tab:
+        left, right = st.columns(2)
+        with left:
+            first_down_qb(pbp)
+        with right:
+            top_10_firsts_bar(pbp)
+
+    with rb_tab:
+        st.header("Rushing Efficiency and First-Down Efficiency")
+        rb = calculate_rushing(pbp, load_rb_ids(CURRENT_SEASON))
+        left, right = st.columns(2)
+        with left:
+            if rb.empty:
+                st.warning("No qualifying running backs yet.")
+            else:
+                ryoe_chart(rb)
+                first_down_chart(rb)
+        with right:
+            if not rb.empty:
+                efficiency_chart(rb)
+                top_ryoe_chart(rb)
+
+        running_back_yac()  # below both columns, so it can use the full width
 
 
-tab1, tab2 = st.tabs(['QB First Down Efficiency', 'Running Back Efficiency'])
-
-with tab1:
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        first_down_qb(data)
-        st.markdown('- An R-squared of ~.95 means that first downs explain **~95%** of the outcome variability. The outcome'
-                    ' in this case is touchdowns.', width = 600)
-        st.markdown('- You will also notice that the data can be filtered by short (<20 yards) passes and long'
-                    ' (>= 20 yards) passes, and by location thrown to (left, right, or center).'
-                    '   - You will notice that selecting short passes to the right has the highest R-squared among'
-                    '     the sub-categories, at .82 or it explains 82% of the variability of the data. Overall though,'
-                    '     including all pass distances and all pass location results in the highest performing R-squared.')
-
-    with col2:
-        top_10_firsts_bar(data)
-
-with tab2:
-    col1, col2 = st.columns(2)
-
-    with col1:
-        ryoe, model = calculate_ryoe(data, min_attempts=50)
-
-        calculate_ryoe(data)
-
-        ryoe_efficiency_graph(ryoe)
-
-        rb_first_down_efficiency(data)
-
-    with col2:
-
-            rushing_efficiency_graph(ryoe)
-
-            top_rushing_efficiency(ryoe)
-
-    rb_yac_dashboard()
+main()

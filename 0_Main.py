@@ -240,16 +240,17 @@ MOVED = {"OAK": "LV", "SD": "LAC", "STL": "LA"}
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner="Building matchup model (first run is slow)...")
-def predict_next_week(season):
-    """Home win probabilities for the next unplayed regular-season week."""
+def load_model_games(season):
+    """Every game from week 5 on, with the EPA gaps known before kickoff.
+
+    Runs through the next unplayed week of `season`.
+    """
     schedule = nfl.load_schedules(list(range(TRAIN_START, season + 1))).to_pandas()
     schedule = schedule[schedule["game_type"] == "REG"].replace(
         {"home_team": MOVED, "away_team": MOVED}
     )
     upcoming = schedule[(schedule["season"] == season) & schedule["result"].isna()]
-    if upcoming.empty:
-        return None
-    next_week = upcoming["week"].min()
+    last_week = upcoming["week"].min() if not upcoming.empty else schedule["week"].max()
 
     rows = []
     columns = ["season_type", "play_type", "two_point_attempt", "epa",
@@ -262,7 +263,7 @@ def predict_next_week(season):
         ]
         games = schedule[(schedule["season"] == year) & (schedule["week"] >= 5)]
         if year == season:
-            games = games[games["week"] <= next_week]
+            games = games[games["week"] <= last_week]
         for week, slate in games.groupby("week"):
             past = plays[plays["week"] < week]  # only what was known beforehand
             off = past.groupby("posteam")["epa"].mean()
@@ -273,29 +274,68 @@ def predict_next_week(season):
                 home_field=(slate["location"] != "Neutral").astype(int),
             ))
     if not rows:
-        return None
-    games = pd.concat(rows)
+        return pd.DataFrame()
+    return pd.concat(rows, ignore_index=True)
 
+
+def fit_win_model(games):
     train = games[games["result"].notna() & (games["result"] != 0)]
-    model = smf.logit(
+    return smf.logit(
         "home_win ~ off + dfn + home_field - 1",
         data=train.assign(home_win=(train["result"] > 0).astype(int)),
     ).fit(disp=0)
 
-    slate = games[(games["season"] == season) & (games["week"] == next_week)
-                  & games["result"].isna()].copy()
-    if slate.empty:
-        return None
-    slate["model"] = model.predict(slate)
 
+def market_probability(games):
+    """Home win probability from the moneylines, bookmaker margin removed."""
     def implied(line):
         return np.where(line < 0, -line / (-line + 100), 100 / (line.abs() + 100))
 
-    home = implied(slate["home_moneyline"].astype(float))
-    away = implied(slate["away_moneyline"].astype(float))
-    has_line = slate["home_moneyline"].notna() & slate["away_moneyline"].notna()
-    slate["market"] = np.where(has_line, home / (home + away), np.nan)
+    home = implied(games["home_moneyline"].astype(float))
+    away = implied(games["away_moneyline"].astype(float))
+    has_line = games["home_moneyline"].notna() & games["away_moneyline"].notna()
+    return np.where(has_line, home / (home + away), np.nan)
+
+
+def predict_next_week(season):
+    """Home win probabilities for the next unplayed regular-season week."""
+    games = load_model_games(season)
+    if games.empty:
+        return None
+    slate = games[(games["season"] == season) & games["result"].isna()].copy()
+    if slate.empty:
+        return None
+    slate["model"] = fit_win_model(games).predict(slate)
+    slate["market"] = market_probability(slate)
     return slate[["week", "gameday", "home_team", "away_team", "model", "market"]]
+
+
+@st.cache_data(ttl=CACHE_TTL)
+def backtest_season(season):
+    """Replay each completed week, fitting only on games played before it."""
+    games = load_model_games(season)
+    if games.empty:
+        return games
+    current = games["season"] == season
+    played = games[current & games["result"].notna() & (games["result"] != 0)]
+    weeks = []
+    for week, slate in played.groupby("week"):
+        known = games[(games["season"] < season) | (current & (games["week"] < week))]
+        slate = slate.assign(model=fit_win_model(known).predict(slate))
+        weeks.append(slate)
+    if not weeks:
+        return pd.DataFrame()
+    done = pd.concat(weeks)
+    done["market"] = market_probability(done)
+    home_won = done["result"] > 0
+    model_home = done["model"] >= 0.5
+    done["pick"] = np.where(model_home, done["home_team"], done["away_team"])
+    done["winner"] = np.where(home_won, done["home_team"], done["away_team"])
+    done["confidence"] = np.where(model_home, done["model"], 1 - done["model"])
+    done["correct"] = (model_home == home_won).astype(int)
+    market_right = ((done["market"] >= 0.5) == home_won).astype(float)
+    done["market_correct"] = market_right.where(done["market"].notna())
+    return done
 
 
 MATCHUP_CSS = """<style>
@@ -370,6 +410,70 @@ def matchup_section():
         return
     teams = nfl.load_teams().to_pandas().set_index("team_abbr")
     st.markdown(matchup_html(slate, teams), unsafe_allow_html=True)
+
+
+def backtest_section():
+    st.subheader(f"{CURRENT_SEASON} Report Card: Predictions vs. Results")
+    done = backtest_season(CURRENT_SEASON)
+    if done.empty:
+        st.info("No completed weeks to grade yet. Grading starts at Week 5.")
+        return
+
+    right, total = done["correct"].sum(), len(done)
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Model Picks Correct", f"{right / total:.0%}", f"{right} of {total}",
+                delta_color="off")
+    col2.metric("Expected From Its Own Odds", f"{done['confidence'].mean():.0%}")
+    col3.metric("Betting Favorites Correct", f"{done['market_correct'].mean():.0%}")
+
+    weekly = done.groupby("week").agg(
+        Model=("correct", "mean"), Market=("market_correct", "mean"),
+        Expected=("confidence", "mean"),
+    )
+    fig = go.Figure()
+    for name, label, style in [
+        ("Model", "Model: actual", dict(color="#1d4ed8", width=4)),
+        ("Expected", "Model: expected", dict(color="#1d4ed8", width=2, dash="dot")),
+        ("Market", "Betting favorites: actual", dict(color="#f59e0b", width=3)),
+    ]:
+        fig.add_trace(go.Scatter(
+            x=weekly.index, y=weekly[name], name=label, line=style,
+            mode="lines+markers", hovertemplate="Week %{x}: %{y:.0%}",
+        ))
+    fig.add_hline(y=0.5, line_dash="dash", line_color="lightgray",
+                  annotation_text="Coin flip")
+    fig.update_xaxes(title="Week", dtick=1)
+    fig.update_yaxes(title="Winners Picked", tickformat=".0%", range=[0, 1.05])
+    fig.update_layout(title="Accuracy by Week", legend=dict(orientation="h", y=1.08))
+    show(fig, height=450)
+
+    # One tile per game: green if the pick won, most confident at the bottom
+    done = done.sort_values(["week", "confidence"], ascending=[True, False]).copy()
+    done["slot"] = done.groupby("week").cumcount()
+    fig = go.Figure()
+    for flag, label, color in [(1, "Correct", "#15803d"), (0, "Missed", "#dc2626")]:
+        part = done[done["correct"] == flag]
+        fig.add_trace(go.Bar(
+            x=part["week"], y=[1] * len(part), base=part["slot"], name=label,
+            marker=dict(color=color, line=dict(color="white", width=2)),
+            text=[f"{g.pick} {g.confidence:.0%}" for g in part.itertuples()],
+            textposition="inside", insidetextanchor="middle", textangle=0,
+            textfont=dict(color="white"),
+            customdata=part[["away_team", "home_team", "winner"]],
+            hovertemplate="%{customdata[0]} @ %{customdata[1]}<br>Pick: %{text}"
+                          "<br>Winner: %{customdata[2]}<extra></extra>",
+        ))
+    fig.update_layout(barmode="overlay", bargap=0.08,
+                      title="Every Pick (most confident at the bottom)",
+                      legend=dict(orientation="h", y=1.04))
+    fig.update_xaxes(title="Week", dtick=1)
+    fig.update_yaxes(visible=False)
+    show(fig, height=650)
+    st.caption(
+        "A replay, not a record of picks published at the time: each week is refit on "
+        "earlier games only. Ties are left out. 'Expected' is the average probability "
+        "the model gave its own picks. Market lines are those stored in the schedule data."
+    )
 
 
 # ------------------------------------------------------------------
@@ -1073,6 +1177,7 @@ def main():
 
     with team_tab:
         matchup_section()
+        backtest_section()
         team_epa_tab(pbp)
 
     with qb_tab:

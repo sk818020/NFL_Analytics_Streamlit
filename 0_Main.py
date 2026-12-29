@@ -204,6 +204,109 @@ def top_10_firsts_bar(pbp):
     )
 
 
+def air_yards_vs_yac_chart(pbp, top_n=20):
+    # Completions only, so the two pieces add up to yards gained through the air
+    qbs = (
+        pbp[pbp["complete_pass"] == 1]
+        .groupby(["passer_player_id", "posteam"], as_index=False)
+        .agg(
+            passer=("passer_player_name", "first"),
+            completions=("complete_pass", "sum"),
+            air=("air_yards", "sum"),
+            yac=("yards_after_catch", "sum"),
+        )
+    )
+    if qbs.empty:
+        st.warning("No completions found.")
+        return
+
+    qbs["total"] = qbs["air"] + qbs["yac"]
+    qbs = qbs.nlargest(top_n, "total")
+    qbs["QB"] = qbs["passer"] + " (" + qbs["posteam"] + ")"
+    qbs["air_per"] = qbs["air"] / qbs["completions"]
+    qbs["yac_per"] = qbs["yac"] / qbs["completions"]
+    qbs = qbs.rename(columns={"air": "Air Yards", "yac": "Yards After Catch"})
+
+    fig = px.bar(
+        qbs, x=["Air Yards", "Yards After Catch"], y="QB", orientation="h",
+        hover_data={"completions": True, "total": ":,.0f",
+                    "air_per": ":.1f", "yac_per": ":.1f"},
+        labels={"value": "Yards on Completions", "variable": "",
+                "completions": "Completions", "total": "Total Yards",
+                "air_per": "Air Yards / Completion",
+                "yac_per": "YAC / Completion", "QB": "Quarterback"},
+        title=f"Top {len(qbs)} QBs: Air Yards vs. Yards After Catch",
+    )
+    fig.update_yaxes(categoryorder="total ascending", title=None)
+    fig.update_layout(legend=dict(orientation="h", y=1.02, x=0))
+    show(fig, height=700)
+
+
+def yardage_correlation_charts(pbp):
+    st.subheader("Air Yards or YAC: Which Tracks Touchdowns and First Downs?")
+    col1, col2 = st.columns(2)
+    basis = col1.radio("Compare", ["Per completion", "Season totals"], horizontal=True)
+    min_comp = col2.slider("Minimum Completions", 25, 300, 100, 25)
+
+    qbs = (
+        pbp[pbp["complete_pass"] == 1]
+        .groupby(["passer_player_id", "posteam"], as_index=False)
+        .agg(
+            passer=("passer_player_name", "first"),
+            completions=("complete_pass", "sum"),
+            air=("air_yards", "sum"),
+            yac=("yards_after_catch", "sum"),
+            tds=("pass_touchdown", "sum"),
+            firsts=("first_down_pass", "sum"),
+        )
+    )
+    qbs = qbs[qbs["completions"] >= min_comp].copy()
+
+    yardage = {"air": "Air Yards", "yac": "Yards After Catch"}
+    outcomes = {"tds": "Touchdowns", "firsts": "First Downs"}
+    suffix = ""
+    if basis == "Per completion":
+        for column in [*yardage, *outcomes]:
+            qbs[column] = qbs[column] / qbs["completions"]
+        suffix = " per Completion"
+
+    if len(qbs) < 3 or (qbs[[*yardage, *outcomes]].nunique() < 2).any():
+        st.warning("Not enough quarterbacks. Lower the minimum completions.")
+        return
+
+    corr = qbs[list(yardage)].apply(lambda x: qbs[list(outcomes)].corrwith(x))
+    summary = corr.rename(index=outcomes, columns=yardage)
+    fig = px.bar(
+        summary, barmode="group", text_auto=".2f", range_y=[-1, 1],
+        labels={"index": "", "value": "Correlation (r)", "variable": ""},
+        title=f"Correlation Across {len(qbs)} Quarterbacks ({basis})",
+    )
+    show(fig, height=450)
+
+    for outcome, outcome_name in outcomes.items():
+        air, yac = corr.loc[outcome, "air"], corr.loc[outcome, "yac"]
+        closer = "Air yards" if abs(air) > abs(yac) else "Yards after catch"
+        st.markdown(
+            f"- **{outcome_name}:** {closer} has the stronger correlation "
+            f"(air r = {air:.2f}, YAC r = {yac:.2f})."
+        )
+    st.caption(
+        "Correlation is not cause. With few quarterbacks, small gaps in r may be noise."
+    )
+
+    for outcome, outcome_name in outcomes.items():
+        for column, side in zip(yardage, st.columns(2)):
+            fig = px.scatter(
+                qbs, x=column, y=outcome, trendline="ols", hover_name="passer",
+                hover_data=["posteam", "completions"],
+                title=f"{yardage[column]} vs. {outcome_name} (r = {corr.loc[outcome, column]:.2f})",
+                labels={column: yardage[column] + suffix,
+                        outcome: outcome_name + suffix},
+            )
+            with side:
+                show(fig, height=450)
+
+
 # ------------------------------------------------------------------
 # Running backs: play-by-play
 # ------------------------------------------------------------------
@@ -396,6 +499,8 @@ def main():
             first_down_qb(pbp)
         with right:
             top_10_firsts_bar(pbp)
+        air_yards_vs_yac_chart(pbp)  # full width, below both columns
+        yardage_correlation_charts(pbp)
 
     with rb_tab:
         st.header("Rushing Efficiency and First-Down Efficiency")

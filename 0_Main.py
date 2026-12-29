@@ -307,6 +307,162 @@ def yardage_correlation_charts(pbp):
                 show(fig, height=450)
 
 
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Loading pressure data...")
+def load_pressure_throws(season):
+    """Return (pass attempts with a `pressured` flag, True if pressure was charted)."""
+    pbp = load_pbp(season)
+    throws = pbp[
+        (pbp["pass_attempt"] == 1) & (pbp["sack"] != 1) & (pbp["qb_spike"] != 1)
+        & (pbp["two_point_attempt"] != 1) & pbp["passer_player_id"].notna()
+    ]
+    columns = ["game_id", "play_id", "passer_player_id", "passer_player_name",
+               "posteam", "complete_pass", "qb_hit"]
+    throws = throws[columns]
+
+    try:
+        charted = nfl.load_participation(season).to_pandas()
+    except ValueError:  # season not released yet: fall back to QB hits
+        return throws.assign(pressured=throws["qb_hit"] == 1), False
+
+    charted = charted.rename(columns={"nflverse_game_id": "game_id"})
+    throws = throws.merge(
+        charted[["game_id", "play_id", "was_pressure"]], on=["game_id", "play_id"]
+    ).dropna(subset=["was_pressure"])
+    return throws.assign(pressured=throws["was_pressure"].astype(bool)), True
+
+
+def pressure_completion_chart():
+    st.subheader("Completion Percentage Under Pressure")
+    col1, col2 = st.columns(2)
+    season = col1.selectbox(
+        "Season", [CURRENT_SEASON - i for i in range(3)], key="pressure_season"
+    )
+    min_throws = col2.slider("Minimum Pressured Attempts", 10, 100, 25, 5)
+
+    throws, charted = load_pressure_throws(season)
+    label = "Under Pressure" if charted else "When Hit"
+    if not charted:
+        st.info(
+            f"Charted pressure isn't available for {season} yet. This view uses "
+            "throws where the QB was hit, which misses hurries. Don't compare it "
+            "directly with earlier seasons."
+        )
+
+    qbs = (
+        throws.groupby(["passer_player_id", "pressured"])["complete_pass"]
+        .agg(["mean", "size"])
+        .unstack()
+    )
+    if True not in qbs.columns.get_level_values(1):
+        st.warning("No pressured attempts found.")
+        return
+    names = throws.groupby("passer_player_id").agg(
+        passer=("passer_player_name", "first"),
+        team=("posteam", lambda t: "/".join(t.unique())),
+    )
+    table = names.assign(
+        pressured=qbs[("mean", True)], clean=qbs[("mean", False)],
+        pressured_att=qbs[("size", True)], clean_att=qbs[("size", False)],
+    )
+    table = table[table["pressured_att"] >= min_throws].dropna()
+    if table.empty:
+        st.warning("No quarterbacks meet the minimum. Lower the slider.")
+        return
+    table["QB"] = table["passer"] + " (" + table["team"] + ")"
+    table = table.sort_values("pressured")
+
+    clean_label = "Clean Pocket" if charted else "Not Hit"
+    long = table.rename(columns={"pressured": label, "clean": clean_label}).melt(
+        id_vars=["QB", "pressured_att", "clean_att"],
+        value_vars=[label, clean_label], var_name="Situation", value_name="rate",
+    )
+    fig = px.scatter(
+        long, x="rate", y="QB", color="Situation",
+        hover_data={"rate": ":.1%", "pressured_att": True, "clean_att": True},
+        labels={"rate": "Completion %", "QB": "Quarterback",
+                "pressured_att": f"Attempts {label}",
+                "clean_att": f"Attempts, {clean_label}"},
+        title=f"{season} Completion %: {label} vs. {clean_label}",
+    )
+    for row in table.itertuples():  # line joining each QB's two dots
+        fig.add_shape(type="line", x0=row.pressured, x1=row.clean,
+                      y0=row.QB, y1=row.QB, layer="below",
+                      line=dict(color="lightgray", width=3))
+    fig.update_traces(marker_size=10)
+    fig.update_yaxes(categoryorder="array", categoryarray=table["QB"], title=None)
+    fig.update_xaxes(tickformat=".0%")
+    show(fig, height=max(450, 24 * len(table)))
+    st.caption("Sacks and spikes are excluded. Throwaways count as incompletions.")
+
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_pfr_passing(season):
+    return nfl.load_pfr_advstats(
+        seasons=season, stat_type="pass", summary_level="season"
+    ).to_pandas()
+
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_pfr_ids(season):
+    """Map Pro Football Reference IDs to play-by-play player IDs."""
+    ids = nfl.load_rosters(season).to_pandas()[["pfr_id", "gsis_id"]]
+    return ids.dropna().drop_duplicates("pfr_id")
+
+
+def pressure_rate_chart(pbp):
+    st.subheader(f"{CURRENT_SEASON} Pressure Faced vs. Completion Percentage")
+    min_attempts = st.slider("Minimum Pass Attempts", 50, 400, 150, 25)
+
+    # Traded players have several rows; the season total has the most attempts
+    pfr = (
+        load_pfr_passing(CURRENT_SEASON)
+        .sort_values("pass_attempts", ascending=False)
+        .drop_duplicates("pfr_id")
+    )
+    throws = pbp[
+        (pbp["pass_attempt"] == 1) & (pbp["sack"] != 1) & (pbp["qb_spike"] != 1)
+        & (pbp["two_point_attempt"] != 1)
+    ]
+    completion = throws.groupby("passer_player_id", as_index=False).agg(
+        completion_rate=("complete_pass", "mean")
+    )
+    qbs = (
+        pfr[pfr["pass_attempts"] >= min_attempts]
+        .merge(load_pfr_ids(CURRENT_SEASON), on="pfr_id")
+        .merge(completion, left_on="gsis_id", right_on="passer_player_id")
+    )
+    if qbs.empty:
+        st.warning("No quarterbacks meet the minimum. Lower the slider.")
+        return
+    qbs["completion_pct"] = 100 * qbs["completion_rate"]
+
+    fig = px.scatter(
+        qbs, x="pressure_pct", y="completion_pct", hover_name="player",
+        hover_data={
+            "team": True, "pass_attempts": True, "times_pressured": True,
+            "times_hurried": True, "times_hit": True, "times_blitzed": True,
+            "bad_throw_pct": True, "pressure_pct": ":.1f", "completion_pct": ":.1f",
+        },
+        labels={
+            "pressure_pct": "Pressure Rate (%)",
+            "completion_pct": "Completion % (all throws)", "team": "Team",
+            "pass_attempts": "Pass Attempts", "times_pressured": "Times Pressured",
+            "times_hurried": "Hurried", "times_hit": "Hit",
+            "times_blitzed": "Blitzed", "bad_throw_pct": "Bad Throw %",
+        },
+    )
+    fig.update_traces(marker_size=11)
+    add_reference_lines(
+        fig, x=qbs["pressure_pct"].mean(), y=qbs["completion_pct"].mean(),
+        x_label="Average Pressure", y_label="Average Completion %",
+    )
+    show(fig)
+    st.caption(
+        "Pressure data: Pro Football Reference. Completion % covers all throws, "
+        "not only the pressured ones."
+    )
+
+
 # ------------------------------------------------------------------
 # Running backs: play-by-play
 # ------------------------------------------------------------------
@@ -501,6 +657,8 @@ def main():
             top_10_firsts_bar(pbp)
         air_yards_vs_yac_chart(pbp)  # full width, below both columns
         yardage_correlation_charts(pbp)
+        pressure_rate_chart(pbp)
+        pressure_completion_chart()
 
     with rb_tab:
         st.header("Rushing Efficiency and First-Down Efficiency")

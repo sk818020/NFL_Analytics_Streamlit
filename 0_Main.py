@@ -1,7 +1,11 @@
 import nflreadpy as nfl
+import numpy as np
+import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import statsmodels.formula.api as smf
 import streamlit as st
+from plotly.subplots import make_subplots
 
 st.set_page_config(layout="wide")
 
@@ -113,6 +117,118 @@ def display_header(pbp):
             <span>{CURRENT_SEASON} season · games through {updated}</span>
         </div>
     """, unsafe_allow_html=True)
+
+
+# ------------------------------------------------------------------
+# Teams: offensive vs defensive EPA
+# ------------------------------------------------------------------
+
+# Playoff status is not in the play-by-play data, so it is entered by hand.
+# Source: nfl.com/standings/playoff-picture. Update after each week's games.
+STATUS_SEASON, STATUS_WEEK = 2026, 16
+CLINCHED = {"BUF", "DEN", "JAX", "SF", "CHI", "CAR", "DET"}
+ELIMINATED = {"HOU", "LV", "NYJ", "BAL", "IND", "LAC", "TEN", "MIA",
+              "TB", "DAL", "NO", "ARI", "ATL", "PHI"}
+
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_team_info():
+    columns = ["team_abbr", "team_name", "team_conf", "team_division", "team_logo_espn"]
+    return nfl.load_teams().to_pandas()[columns]
+
+
+def team_epa(pbp):
+    """Regular-season EPA per play on offense and allowed on defense."""
+    plays = pbp[
+        (pbp["season_type"] == "REG") & pbp["play_type"].isin(["pass", "run"])
+        & (pbp["two_point_attempt"] != 1) & pbp["epa"].notna()
+    ]
+    offense = plays.groupby("posteam")["epa"].mean().rename("off_epa")
+    defense = plays.groupby("defteam")["epa"].mean().rename("def_epa")
+    return (
+        pd.concat([offense, defense], axis=1)
+        .rename_axis("team_abbr").reset_index()
+        .merge(load_team_info(), on="team_abbr")
+    )
+
+
+def padded_range(values, pad=0.15):
+    margin = (values.max() - values.min()) * pad or 0.05
+    return [values.min() - margin, values.max() + margin]
+
+
+def team_epa_tab(pbp):
+    st.subheader("Offensive vs. Defensive EPA per Play")
+    teams = team_epa(pbp)
+    has_status = CURRENT_SEASON == STATUS_SEASON
+    teams["status"] = "Unknown"
+    if has_status:
+        teams["status"] = "In contention"
+        teams.loc[teams["team_abbr"].isin(CLINCHED), "status"] = "Clinched"
+        teams.loc[teams["team_abbr"].isin(ELIMINATED), "status"] = "Eliminated"
+
+    col1, col2, col3 = st.columns(3)
+    statuses = col1.multiselect(
+        "Playoff Status", ["Clinched", "In contention", "Eliminated"],
+        placeholder="All teams", disabled=not has_status,
+    )
+    conference = col2.selectbox("Conference", ["All", "AFC", "NFC"])
+    divisions = sorted(
+        d for d in teams["team_division"].unique()
+        if conference == "All" or d.startswith(conference)
+    )
+    division = col3.selectbox("Division", ["All", *divisions])
+
+    shown = teams
+    if statuses:
+        shown = shown[shown["status"].isin(statuses)]
+    if conference != "All":
+        shown = shown[shown["team_conf"] == conference]
+    if division != "All":
+        shown = shown[shown["team_division"] == division]
+    if shown.empty:
+        st.warning("No teams match these filters.")
+        return
+
+    fig = px.scatter(
+        shown, x="off_epa", y="def_epa", hover_name="team_name",
+        hover_data={"off_epa": ":.3f", "def_epa": ":.3f",
+                    "team_division": True, "status": True},
+        labels={"off_epa": "Offensive EPA per Play (higher is better)",
+                "def_epa": "Defensive EPA Allowed per Play (lower is better)",
+                "team_division": "Division", "status": "Playoff Status"},
+    )
+    fig.update_traces(marker=dict(size=34, opacity=0))  # hover targets under logos
+
+    # Ranges and averages use all 32 teams, so filtering doesn't move anything
+    x_range = padded_range(teams["off_epa"], 0.08)
+    y_range = padded_range(teams["def_epa"], 0.08)
+    for team in shown.itertuples():
+        fig.add_layout_image(
+            source=team.team_logo_espn.replace("500-dark", "500"),
+            x=team.off_epa, y=team.def_epa, xref="x", yref="y",
+            sizex=(x_range[1] - x_range[0]) * 0.07,
+            sizey=(y_range[1] - y_range[0]) * 0.09,
+            xanchor="center", yanchor="middle", sizing="contain", layer="above",
+        )
+    fig.update_xaxes(range=x_range)
+    fig.update_yaxes(range=y_range[::-1])  # reversed: good defenses at the top
+    add_reference_lines(
+        fig, x=teams["off_epa"].mean(), y=teams["def_epa"].mean(),
+        x_label="League Average", y_label="League Average",
+    )
+    show(fig, height=750)
+
+    note = "Top right is good on both sides. Regular season only; passes and runs."
+    if has_status:
+        note += f" Playoff status as of Week {STATUS_WEEK} (entered by hand)."
+        latest = pbp.loc[pbp["season_type"] == "REG", "week"].max()
+        if latest > STATUS_WEEK:
+            st.warning(
+                f"Games through Week {latest} are loaded, but playoff status is from "
+                f"Week {STATUS_WEEK}. Update CLINCHED and ELIMINATED in the code."
+            )
+    st.caption(note)
 
 
 # ------------------------------------------------------------------
@@ -464,6 +580,169 @@ def pressure_rate_chart(pbp):
 
 
 # ------------------------------------------------------------------
+# Quarterbacks: conversions by yards to go and pressure
+# ------------------------------------------------------------------
+
+DISTANCE_LABELS = ["1-3", "4-6", "7-10", "11+"]
+MIN_CELL = 5  # hide a quarterback's cell below this many dropbacks
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Preparing dropbacks...")
+def load_dropbacks(season):
+    """Return (dropbacks with `pressured` and `converted`, True if charted).
+
+    Includes passes, sacks and scrambles. Spikes, two-point tries and plays
+    wiped out by penalty are excluded.
+    """
+    pbp = load_pbp(season)
+    plays = pbp[
+        (pbp["qb_dropback"] == 1) & pbp["play_type"].isin(["pass", "run"])
+        & (pbp["qb_spike"] != 1) & (pbp["two_point_attempt"] != 1)
+        & pbp["down"].notna() & pbp["passer_id"].notna()
+    ].copy()
+
+    # A first down or an offensive touchdown counts; penalty first downs do not
+    plays["converted"] = (
+        (plays["first_down_pass"] == 1) | (plays["first_down_rush"] == 1)
+        | ((plays["touchdown"] == 1) & (plays["td_team"] == plays["posteam"]))
+    ).astype(int)
+
+    try:
+        charted = nfl.load_participation(season).to_pandas()
+    except ValueError:  # season not released yet
+        charted = None
+
+    if charted is None:
+        plays["pressured"] = (plays["sack"] == 1) | (plays["qb_hit"] == 1)
+    else:
+        charted = charted.rename(columns={"nflverse_game_id": "game_id"})
+        plays = plays.merge(
+            charted[["game_id", "play_id", "was_pressure"]],
+            on=["game_id", "play_id"],
+        ).dropna(subset=["was_pressure"])
+        plays["pressured"] = plays["was_pressure"].astype(bool)
+
+    plays["distance"] = pd.cut(
+        plays["ydstogo"], [0, 3, 6, 10, float("inf")], labels=DISTANCE_LABELS
+    ).astype(str)
+    columns = ["passer_id", "passer", "posteam", "down", "ydstogo", "distance",
+               "pressured", "converted"]
+    return plays[columns], charted is not None
+
+
+def add_expected_conversion(plays):
+    """League expected conversion from down, yards to go and pressure."""
+    model = smf.logit(
+        "converted ~ C(down) + np.log(ydstogo) * C(pressured)", data=plays
+    ).fit(disp=0)
+    return plays.assign(expected=model.predict(plays))
+
+
+def conversion_section():
+    st.subheader("First-Down Conversion by Yards to Go and Pressure")
+    col1, col2, col3 = st.columns(3)
+    season = col1.selectbox(
+        "Season", [CURRENT_SEASON - i for i in range(3)], key="conv_season"
+    )
+    downs = col2.multiselect("Downs", [1, 2, 3, 4], default=[3, 4])
+    min_plays = col3.slider("Minimum Dropbacks", 10, 300, 50, 10)
+
+    plays, charted = load_dropbacks(season)
+    yes, no = ("Pressured", "Clean") if charted else ("Sacked or Hit", "Not Sacked or Hit")
+    if not charted:
+        st.info(
+            f"Charted pressure isn't available for {season}. 'Sacked or hit' "
+            "misses hurries and depends partly on how the play ended, so expect "
+            "a different gap than charted seasons show."
+        )
+    if not downs:
+        st.warning("Select at least one down.")
+        return
+
+    # Fit on all downs, then filter, so the baseline doesn't change with the filter
+    plays = add_expected_conversion(plays)
+    plays = plays[plays["down"].isin(downs)]
+    plays = plays.assign(situation=plays["pressured"].map({True: yes, False: no}))
+
+    # League picture
+    league = plays.groupby(["distance", "situation"], as_index=False).agg(
+        rate=("converted", "mean"), dropbacks=("converted", "size")
+    )
+    fig = px.bar(
+        league, x="distance", y="rate", color="situation", barmode="group",
+        text_auto=".0%", hover_data=["dropbacks"],
+        category_orders={"distance": DISTANCE_LABELS, "situation": [no, yes]},
+        labels={"distance": "Yards to Go", "rate": "Conversion Rate",
+                "situation": "", "dropbacks": "Dropbacks"},
+        title=f"{season} League Conversion Rate",
+    )
+    fig.update_yaxes(tickformat=".0%")
+    show(fig, height=450)
+
+    # One row per quarterback
+    qbs = plays.groupby("passer_id").agg(
+        passer=("passer", "first"),
+        team=("posteam", lambda t: "/".join(t.unique())),
+        dropbacks=("converted", "size"),
+        actual=("converted", "mean"),
+        expected=("expected", "mean"),
+        pressure_rate=("pressured", "mean"),
+    )
+    qbs = qbs[qbs["dropbacks"] >= min_plays].copy()
+    if qbs.empty:
+        st.warning("No quarterbacks meet the minimum. Lower the slider.")
+        return
+    qbs["over_expected"] = qbs["actual"] - qbs["expected"]
+    qbs["QB"] = qbs["passer"] + " (" + qbs["team"] + ")"
+    qbs = qbs.sort_values("over_expected", ascending=False)
+
+    fig = px.bar(
+        qbs, x="over_expected", y="QB", orientation="h", color="over_expected",
+        color_continuous_scale="RdBu", color_continuous_midpoint=0,
+        hover_data={"dropbacks": True, "actual": ":.1%", "expected": ":.1%",
+                    "pressure_rate": ":.1%", "over_expected": ":+.1%"},
+        labels={"over_expected": "Conversion Rate Over Expected", "dropbacks": "Dropbacks",
+                "actual": "Actual", "expected": "Expected",
+                "pressure_rate": f"{yes} Rate"},
+        title="Conversions Over Expected (given down, yards to go and pressure)",
+    )
+    fig.update_yaxes(categoryorder="total ascending", title=None)
+    fig.update_xaxes(tickformat="+.0%")
+    fig.update_layout(coloraxis_showscale=False)
+    show(fig, height=max(450, 22 * len(qbs)))
+
+    # Quarterback x distance, split by pressure
+    cells = plays.groupby(["passer_id", "situation", "distance"])["converted"].agg(
+        ["mean", "size"]
+    )
+    fig = make_subplots(cols=2, shared_yaxes=True, subplot_titles=[no, yes],
+                        horizontal_spacing=0.02)
+    for column, situation in enumerate([no, yes], start=1):
+        grid = cells.reindex(pd.MultiIndex.from_product(
+            [qbs.index, [situation], DISTANCE_LABELS], names=cells.index.names
+        ))
+        shape = (len(qbs), len(DISTANCE_LABELS))
+        rate = grid["mean"].to_numpy().reshape(shape)
+        size = grid["size"].fillna(0).to_numpy().reshape(shape)
+        text = [[f"{r:.0%} ({n:.0f})" if n >= MIN_CELL else ""
+                 for r, n in zip(*row)] for row in zip(rate, size)]
+        fig.add_trace(go.Heatmap(
+            z=np.where(size >= MIN_CELL, rate, np.nan), x=DISTANCE_LABELS,
+            y=qbs["QB"], text=text, texttemplate="%{text}", zmin=0, zmax=1,
+            colorscale="YlGnBu", showscale=False, hoverongaps=False,
+            hovertemplate="%{y}<br>%{x} yards: %{text}<extra></extra>",
+        ), row=1, col=column)
+    fig.update_yaxes(autorange="reversed")
+    fig.update_xaxes(title_text="Yards to Go", type="category")
+    fig.update_layout(title="Conversion Rate (dropbacks) by Quarterback")
+    show(fig, height=max(450, 26 * len(qbs) + 150))
+    st.caption(
+        f"Cells with fewer than {MIN_CELL} dropbacks are blank, and small counts are "
+        "noisy. Expected rates come from a logistic model fit on all downs that season."
+    )
+
+
+# ------------------------------------------------------------------
 # Running backs: play-by-play
 # ------------------------------------------------------------------
 
@@ -647,7 +926,12 @@ def main():
     pbp = load_pbp(CURRENT_SEASON)
     display_header(pbp)
 
-    qb_tab, rb_tab = st.tabs(["QB First Down Efficiency", "Running Back Efficiency"])
+    team_tab, qb_tab, rb_tab = st.tabs(
+        ["Team EPA", "Quarterback Efficiency", "Running Back Efficiency"]
+    )
+
+    with team_tab:
+        team_epa_tab(pbp)
 
     with qb_tab:
         left, right = st.columns(2)
@@ -659,6 +943,7 @@ def main():
         yardage_correlation_charts(pbp)
         pressure_rate_chart(pbp)
         pressure_completion_chart()
+        conversion_section()
 
     with rb_tab:
         st.header("Rushing Efficiency and First-Down Efficiency")
